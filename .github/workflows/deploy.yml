@@ -10,4 +10,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Trigger Deploy
-        run: curl -s -X POST "${{ secrets.DEPLOY_HOOK }}"
+        env:
+          DEPLOY_HOOK: ${{ secrets.DEPLOY_HOOK }}
+        run: |
+          if [ -n "$DEPLOY_HOOK" ]; then
+            curl -s -X POST "$DEPLOY_HOOK"
+          else
+            echo "DEPLOY_HOOK secret is not set; skipping."
+          fi
