@@ -120,14 +120,100 @@ The honest line is: idempotency dedupes **retries of the same intent**, not **ne
 
 ## The same pattern, productized: EzyForm
 
-This shape was not invented for the demo. EzyForm had the same double-submission problem: a form submission could be delivered more than once, and the naive guard was again on the client.
+This shape was not invented for the demo. EzyForm (the product built from the Potro repo) had the same double-submission problem: a form response could be delivered more than once, and the naive guard was again on the client.
 
-The fix used the same idea: a **submission draft** that the client keeps and the server treats as the identity of that submission. A retry carries the draft, so the server can resolve it to the existing submission instead of creating another one.
+The fix used the same idea, at product scale.
 
-What is more interesting is that the guard became a feature:
+### One submission id that survives a reload
 
-- **Submission draft**: an in-progress submission is a real object, not just a pending request.
-- **Auto resume**: reopening the form picks the draft back up instead of starting from a blank state.
+Each fill session gets a `clientSubmissionId`: a random token stored in `sessionStorage`, scoped per tab and per form.
+
+```ts
+// Per-tab, per-form idempotency token. Survives reloads (so a retry after a
+// lost response resolves to the same submission) but not a new tab.
+function getSubmissionToken(formId: string): string {
+  const key = `${SUBMIT_TOKEN_PREFIX}${formId}`
+  const existing = window.sessionStorage.getItem(key)
+  if (existing) return existing
+  const token = randomClientId()
+  window.sessionStorage.setItem(key, token)
+  return token
+}
+```
+
+The server stores it on the submission with a unique index:
+
+```prisma
+model Submission {
+  // Stable token sent by the respondent's fill session. Unique so a retried or
+  // duplicated POST resolves to the same submission instead of creating a new one.
+  clientSubmissionId String? @unique
+}
+```
+
+If two requests race, one insert wins and the other hits the unique violation. Instead of returning an error, the handler catches it, looks up the existing row by token, deletes the draft, and returns success with `duplicate: true`:
+
+```ts
+if (!refillTokenId && (error as { code?: string })?.code === 'P2002') {
+  const existing = await db.submission.findUnique({
+    where: { clientSubmissionId },
+    select: { id: true },
+  })
+  if (existing) {
+    // ...delete the draft, return the existing submission
+    return json({ success: true, data: { id: existing.id }, duplicate: true })
+  }
+}
+```
+
+That last part matters: the duplicate path does not re-run notifications, emails, or sheet sync. A retry gets the result of the original work, not a second copy of it.
+
+After a successful submit, the token is cleared so the next response from the same tab is a genuinely new intent.
+
+### The draft is a real object
+
+The second half is the feature that grew out of the guard. EzyForm autosaves an unfinished response as a `FormDraft` row:
+
+```prisma
+model FormDraft {
+  sessionId          String
+  formId             String
+  response           Json
+  formHash           String
+  currentIndex       Int?
+  clientSubmissionId String @unique
+  expiresAt          DateTime
+
+  @@unique([sessionId, formId])
+}
+```
+
+One draft per (browser session, form). The session is a signed, `httpOnly` cookie carrying an opaque 256-bit id, valid for seven days and refreshed on writes. The cookie is only created on the first write (a draft save, an upload, an OTP), never on a plain page view.
+
+Autosave fires whenever the respondent moves to another slide, with `keepalive: true` so an in-flight save is not lost on navigation. The endpoint is deliberately paranoid:
+
+- it checks the request origin;
+- it keeps only field ids that exist in the currently published form, so a republish cannot smuggle stale data through;
+- it caps the payload at 200 KB;
+- it skips drafts for unpublished or suspended forms;
+- and it refuses to resurrect a draft if a submission with the same token already exists.
+
+That last rule closes the race between "the response was submitted" and "a late autosave arrived". The save is fire-and-forget, so the server, not the client, decides that the draft is over.
+
+### Auto resume
+
+When the form loads, the server reads the draft, checks expiry, reconciles it against the form's current hash, and clamps the saved slide index to the current field count. If the form changed since the draft was written, it is marked stale rather than silently trusted.
+
+The respondent gets a resume banner: continue where you left off, or start over. Starting over deletes the draft and rotates the token, so the next attempt is a new intent.
+
+So the four layers are still there, just adapted:
+
+| Layer | RADBata | EzyForm |
+|---|---|---|
+| UI | disabled button | disabled submit + validation |
+| Browser | draft id in `localStorage` | session cookie + `sessionStorage` token |
+| Server | `FOR UPDATE` on the draft row | draft upsert, token checked in the submit transaction |
+| Database | `UNIQUE(orders.draft_id)` | `UNIQUE(Submission.clientSubmissionId)` |
 
 The defense and the product improvement are the same mechanism. That is usually a sign the model is right: you stopped thinking about "how do I block a second request" and started thinking about "what is the user actually trying to do".
 
